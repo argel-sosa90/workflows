@@ -1,9 +1,9 @@
 # Runner do GitHub Actions na VPS: ver README.md desta pasta.
 #
 # Cada repositório tem um par de containers:
-#   docker-<repo>  Docker interno, rootless e SEM --privileged, onde os jobs rodam. Tudo o que
-#                  ele grava fica em memória (tmpfs): reinicia depois de cada job e volta
-#                  vazio. Não vê o Docker da VPS.
+#   docker-<repo>  Docker interno, rootless e SEM --privileged, onde os jobs rodam.
+#                  Reinicia depois de cada job e esvazia o próprio volume (data-<repo>).
+#                  Não vê o Docker da VPS.
 #   ctl-<repo>     Pede ao GitHub a credencial de um job só e sobe o runner no Docker
 #                  interno. É o único que conhece o GITHUB_PAT; os jobs não o alcançam.
 #
@@ -28,13 +28,16 @@ x-docker: &docker
     - /tmp
     - /run
     - /home/rootless:uid=1000,gid=1000,mode=755
-    - /data:uid=1000,gid=1000,mode=711,size=${CI_DISK:-6g}
-  # Os jobs contam nestes limites, disco em memória incluído. Na disputa por CPU e memória,
-  # os aplicativos ganham.
+  # Os jobs contam nestes limites. Na disputa por CPU, memória e disco, os aplicativos ganham
+  # (a prioridade de disco só vale se o agendador de E/S da VPS a aceitar).
   cpus: ${CI_CPUS:-2}
   cpu_shares: 128
-  mem_limit: ${CI_MEMORY:-8g}
-  memswap_limit: ${CI_MEMORY:-8g}
+  blkio_config:
+    weight: 50
+  mem_limit: ${CI_MEMORY:-5g}
+  memswap_limit: ${CI_MEMORY:-5g}
+  environment:
+    MIN_FREE_GB: ${CI_MIN_FREE_GB:-10}
   pids_limit: 4096
   oom_score_adj: 500
   stop_grace_period: 5s
@@ -46,6 +49,14 @@ x-docker: &docker
       id=$$(cat /proc/sys/kernel/random/uuid)
       chmod 700 /ctl
       chmod 755 /sock
+      # Esvazia o disco do job anterior. /data é só o volume data-<repo>, e o resto do
+      # container é somente leitura.
+      mountpoint -q /data
+      find /data -mindepth 1 -delete
+      chown 1000:1000 /data
+      # O volume não tem limite de tamanho: com pouco espaço na VPS, o job é interrompido.
+      disk_ok() { [ "$$(df -Pk /data | awk 'NR==2{print $$4}')" -ge $$((MIN_FREE_GB*1048576)) ]; }
+      disk_ok || { echo "menos de $$MIN_FREE_GB GB livres na VPS: sem jobs por ora"; sleep 60; exit 1; }
       # A rede do rootless usa o tun; algumas máquinas o entregam só para root.
       chmod 666 /dev/net/tun
       install -d -o 1000 -g 1000 -m 700 "/sock/$$id"
@@ -56,7 +67,10 @@ x-docker: &docker
       daemon=$$!
       echo "$$id" > /ctl/current
       # Sair do PID 1 mata tudo o que o job tenha deixado; o restart recomeça vazio.
-      while kill -0 $$daemon 2>/dev/null && [ "$$(cat /ctl/recycle 2>/dev/null)" != "$$id" ]; do sleep 1; done
+      while kill -0 $$daemon 2>/dev/null && [ "$$(cat /ctl/recycle 2>/dev/null)" != "$$id" ]; do
+        disk_ok || { echo "menos de $$MIN_FREE_GB GB livres na VPS: job interrompido"; break; }
+        sleep 1
+      done
       echo "reciclando"
 
 x-ctl: &ctl
@@ -116,7 +130,7 @@ x-ctl: &ctl
 services:
   docker-family-lists:
     <<: *docker
-    volumes: [sock-family-lists:/sock, ctl-family-lists:/ctl]
+    volumes: [data-family-lists:/data, sock-family-lists:/sock, ctl-family-lists:/ctl]
   ctl-family-lists:
     <<: *ctl
     environment:
@@ -126,5 +140,6 @@ services:
     volumes: [sock-family-lists:/sock, ctl-family-lists:/ctl]
 
 volumes:
+  data-family-lists:
   sock-family-lists:
   ctl-family-lists:

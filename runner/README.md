@@ -9,7 +9,7 @@ Um par de containers por repositório, no projeto `ci-runner` do Dokploy
 ([`compose.yml`](compose.yml)):
 
 - **`docker-<repo>`**: Docker interno, rootless e sem `--privileged`, onde os jobs rodam. O
-  disco dele é memória (tmpfs). Reinicia vazio depois de cada job.
+  disco dele é um volume próprio, esvaziado a cada reinício. Reinicia depois de cada job.
 - **`ctl-<repo>`**: pede ao GitHub uma credencial de uso único e sobe o runner. É o único que
   conhece o token do GitHub.
 
@@ -44,8 +44,8 @@ cancele e rode de novo.
 |---|---|---|
 | `GITHUB_PAT` | vazio | Sem ele, nada é registrado no GitHub |
 | `CI_CPUS` | `2` | Núcleos por repositório |
-| `CI_MEMORY` | `8g` | Memória por repositório, com o disco em memória incluído |
-| `CI_DISK` | `6g` | Limite do disco em memória |
+| `CI_MEMORY` | `5g` | Memória por repositório |
+| `CI_MIN_FREE_GB` | `10` | Com menos espaço livre que isso na VPS, o job é interrompido e o runner não pega outro |
 
 ## Outro repositório
 
