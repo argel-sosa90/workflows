@@ -73,6 +73,12 @@ x-docker: &docker
       done
       echo "reciclando"
 
+# Repositórios de testes leves. Os três runners juntos cabem na folga de memória da VPS mesmo
+# se rodarem ao mesmo tempo (5 + 3 + 3 GB).
+x-leve: &leve
+  mem_limit: ${CI_MEMORY_LEVE:-3g}
+  memswap_limit: ${CI_MEMORY_LEVE:-3g}
+
 x-ctl: &ctl
   image: docker:29-cli
   restart: always
@@ -139,7 +145,35 @@ services:
       RUNNER_IMAGE: ${RUNNER_IMAGE:-ghcr.io/actions/actions-runner:latest}
     volumes: [sock-family-lists:/sock, ctl-family-lists:/ctl]
 
+  docker-glitchpocket:
+    <<: [*leve, *docker]
+    volumes: [data-glitchpocket:/data, sock-glitchpocket:/sock, ctl-glitchpocket:/ctl]
+  ctl-glitchpocket:
+    <<: *ctl
+    environment:
+      REPO: argel-sosa90/glitchpocket
+      GITHUB_PAT: ${GITHUB_PAT:-}
+      RUNNER_IMAGE: ${RUNNER_IMAGE:-ghcr.io/actions/actions-runner:latest}
+    volumes: [sock-glitchpocket:/sock, ctl-glitchpocket:/ctl]
+
+  docker-bills-manager:
+    <<: [*leve, *docker]
+    volumes: [data-bills-manager:/data, sock-bills-manager:/sock, ctl-bills-manager:/ctl]
+  ctl-bills-manager:
+    <<: *ctl
+    environment:
+      REPO: argel-sosa90/bills-manager
+      GITHUB_PAT: ${GITHUB_PAT:-}
+      RUNNER_IMAGE: ${RUNNER_IMAGE:-ghcr.io/actions/actions-runner:latest}
+    volumes: [sock-bills-manager:/sock, ctl-bills-manager:/ctl]
+
 volumes:
   data-family-lists:
   sock-family-lists:
   ctl-family-lists:
+  data-glitchpocket:
+  sock-glitchpocket:
+  ctl-glitchpocket:
+  data-bills-manager:
+  sock-bills-manager:
+  ctl-bills-manager:
