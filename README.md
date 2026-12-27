@@ -4,7 +4,8 @@ Workflows reutilizáveis dos repositórios de `argel-sosa90`.
 
 ## `build-push-deploy.yml`
 
-Build da imagem Docker no runner do GitHub, push para
+Build da imagem Docker no runner do GitHub (ou na VPS, ver
+[`runner/`](runner/README.md)), push para
 `registry.asolutions.dev` (tags `latest` e `sha-<commit>`) e deploy no Dokploy
 pelo webhook. Sem cache de build, para não consumir a cota do plano gratuito.
 

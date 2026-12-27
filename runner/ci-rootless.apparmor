@@ -1,0 +1,8 @@
+# Perfil AppArmor do Docker interno do runner (compose.yml): libera namespaces de usuário só
+# para os containers que pedem este perfil. A trava do Ubuntu continua valendo para o resto.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile ci-rootless flags=(unconfined) {
+  userns,
+}

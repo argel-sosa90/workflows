@@ -1,0 +1,130 @@
+# Runner do GitHub Actions na VPS: ver README.md desta pasta.
+#
+# Cada repositório tem um par de containers:
+#   docker-<repo>  Docker interno, rootless e SEM --privileged, onde os jobs rodam. Tudo o que
+#                  ele grava fica em memória (tmpfs): reinicia depois de cada job e volta
+#                  vazio. Não vê o Docker da VPS.
+#   ctl-<repo>     Pede ao GitHub a credencial de um job só e sobe o runner no Docker
+#                  interno. É o único que conhece o GITHUB_PAT; os jobs não o alcançam.
+#
+# "$$" é o "$" do shell: o Compose interpolaria um "$" sozinho.
+
+x-docker: &docker
+  image: docker:29-dind-rootless
+  restart: always
+  # O PID 1 é root e só vigia; o daemon roda como o usuário rootless (uid 1000). Um job que
+  # escape para esse usuário não consegue impedir a reciclagem.
+  user: root
+  read_only: true
+  # O que o rootless exige no lugar de --privileged. O perfil ci-rootless é instalado uma vez
+  # na VPS (README.md): sem ele, o container nem chega a ser criado.
+  security_opt:
+    - seccomp=unconfined
+    - apparmor=ci-rootless
+    - systempaths=unconfined
+  devices:
+    - /dev/net/tun
+  tmpfs:
+    - /tmp
+    - /run
+    - /home/rootless:uid=1000,gid=1000,mode=755
+    - /data:uid=1000,gid=1000,mode=711,size=${CI_DISK:-6g}
+  # Os jobs contam nestes limites, disco em memória incluído. Na disputa por CPU e memória,
+  # os aplicativos ganham.
+  cpus: ${CI_CPUS:-2}
+  cpu_shares: 128
+  mem_limit: ${CI_MEMORY:-8g}
+  memswap_limit: ${CI_MEMORY:-8g}
+  pids_limit: 4096
+  oom_score_adj: 500
+  stop_grace_period: 5s
+  entrypoint: ["sh", "-c"]
+  command:
+    - |
+      set -eu
+      # Uma identidade por vida do container; só root escreve em /ctl.
+      id=$$(cat /proc/sys/kernel/random/uuid)
+      chmod 700 /ctl
+      chmod 755 /sock
+      # A rede do rootless usa o tun; algumas máquinas o entregam só para root.
+      chmod 666 /dev/net/tun
+      install -d -o 1000 -g 1000 -m 700 "/sock/$$id"
+      export SOCK_DIR="/sock/$$id"
+      su rootless -s /bin/sh -c '
+        export HOME=/home/rootless XDG_RUNTIME_DIR="$$SOCK_DIR" DOCKER_TLS_CERTDIR=
+        exec dockerd-entrypoint.sh dockerd --data-root /data --host "unix://$$SOCK_DIR/docker.sock"' &
+      daemon=$$!
+      echo "$$id" > /ctl/current
+      # Sair do PID 1 mata tudo o que o job tenha deixado; o restart recomeça vazio.
+      while kill -0 $$daemon 2>/dev/null && [ "$$(cat /ctl/recycle 2>/dev/null)" != "$$id" ]; do sleep 1; done
+      echo "reciclando"
+
+x-ctl: &ctl
+  image: docker:29-cli
+  restart: always
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  # Só para usar o socket do Docker interno, que pertence ao uid 1000.
+  cap_add: [DAC_OVERRIDE]
+  security_opt: ["no-new-privileges"]
+  mem_limit: 128m
+  stop_grace_period: 2s
+  entrypoint: ["sh", "-c"]
+  command:
+    - |
+      set -eu
+      log() { echo "$$(date -u +%FT%TZ) $$REPO: $$*"; }
+      ready=
+      for i in $$(seq 120); do
+        id=$$(cat /ctl/current 2>/dev/null || true)
+        if [ -n "$$id" ] && [ "$$id" != "$$(cat /ctl/recycle 2>/dev/null)" ]; then
+          export DOCKER_HOST="unix:///sock/$$id/docker.sock"
+          if docker version >/dev/null 2>&1; then ready=1; break; fi
+        fi
+        sleep 1
+      done
+      [ -n "$$ready" ] || { log "o Docker interno não subiu"; exit 1; }
+      log "Docker interno pronto: $$(docker info -f '{{.ServerVersion}} {{.Driver}} {{.SecurityOptions}}')"
+      if [ -z "$$GITHUB_PAT" ]; then
+        log "GITHUB_PAT vazio: nada é registrado no GitHub"; exec sleep 2147483647
+      fi
+      # Baixa a imagem antes de se oferecer: a espera fica entre os jobs, não dentro deles.
+      docker pull -q "$$RUNNER_IMAGE" >/dev/null
+      # Credencial de uso único: o GitHub remove o runner depois de um job.
+      name="vps-$$(date +%s)-$$(hostname)"
+      if ! reply=$$(wget -qO- \
+        --header "Authorization: Bearer $$GITHUB_PAT" \
+        --header "Accept: application/vnd.github+json" \
+        --header "Content-Type: application/json" \
+        --post-data "{\"name\":\"$$name\",\"runner_group_id\":1,\"labels\":[\"self-hosted\",\"linux\",\"x64\",\"vps\"]}" \
+        "https://api.github.com/repos/$$REPO/actions/runners/generate-jitconfig" 2>/tmp/err); then
+        log "o GitHub recusou o registro: $$(cat /tmp/err)"; sleep 60; exit 1
+      fi
+      jit=$$(printf '%s' "$$reply" | tr -d '\n' | sed -n 's/.*"encoded_jit_config": *"\([^"]*\)".*/\1/p')
+      [ -n "$$jit" ] || { log "resposta sem credencial"; sleep 60; exit 1; }
+      log "esperando um job como $$name"
+      # --network host é a rede do Docker interno, não a da VPS: é o que faz um serviço do
+      # job (Postgres) responder em localhost. 2375 é o grupo docker da imagem dind, dono
+      # do socket interno.
+      docker run --name runner --network host --group-add 2375 \
+        -v "/sock/$$id/docker.sock:/var/run/docker.sock" \
+        "$$RUNNER_IMAGE" ./run.sh --jitconfig "$$jit" || log "o runner saiu com erro"
+      log "job terminado; reciclando"
+      echo "$$id" > /ctl/recycle
+
+services:
+  docker-family-lists:
+    <<: *docker
+    volumes: [sock-family-lists:/sock, ctl-family-lists:/ctl]
+  ctl-family-lists:
+    <<: *ctl
+    environment:
+      REPO: argel-sosa90/family-lists
+      GITHUB_PAT: ${GITHUB_PAT:-}
+      RUNNER_IMAGE: ${RUNNER_IMAGE:-ghcr.io/actions/actions-runner:latest}
+    volumes: [sock-family-lists:/sock, ctl-family-lists:/ctl]
+
+volumes:
+  sock-family-lists:
+  ctl-family-lists:
